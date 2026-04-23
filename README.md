@@ -1,17 +1,41 @@
 # NemoClaw + Hermes Agent: Complete Setup Guide
 
+## Overview
+
+This guide covers two deployment scenarios that can run simultaneously on the same NemoClaw host:
+
+| Scenario | Sandbox | Inference | Use case |
+|---|---|---|---|
+| **Personal** | `my-hermes-assistant` | Local vLLM (Qwen3.5-9B) | Single user, local GPU desktop |
+| **Team** | `hermes-remote` | Remote vLLM (team GPU server) | Team sharing a larger model on a dedicated server |
+
+Both sandboxes are exposed through Open WebUI with labeled model entries so you can switch between them per conversation.
+
+### Port Layout
+
+```
+Sandbox 1 (my-hermes-assistant)  internal:8642 → openshell forward → host:8642 → socat → host:8643 → Open WebUI conn 1
+Sandbox 2 (hermes-remote)        internal:8642 → socat(inside) → internal:8644 → openshell forward → host:8644 → socat → host:8645 → Open WebUI conn 2
+```
+
+> **Why the extra socat inside sandbox 2?** `openshell forward` maps the same port number on both sides
+> (host:8644 → sandbox:8644). Hermes always listens on 8642 inside the sandbox. The internal socat bridge
+> redirects sandbox:8644 → sandbox:8642 to close the gap.
+
+---
+
 ## Prerequisites
 
-- **GPU:** NVIDIA RTX 6000 Ada (48GB) or similar
-- **Software:** Git, Docker (with NVIDIA Container Toolkit), Node.js 22.16+, Python 3.11+, `uv`, `socat`
+- **GPU:** NVIDIA RTX 6000 Ada (48GB) or similar for local vLLM; a remote GPU server for the team scenario
+- **Software:** Git, Docker (with NVIDIA Container Toolkit), Node.js 22.16+, Python 3.11+, `uv`, `socat`, `tmux`
 
 ```bash
-sudo apt-get install -y socat
+sudo apt-get install -y socat tmux
 ```
 
 ---
 
-## Part 1 — Deploy vLLM with Qwen3.5-9B
+## Part 1 — Local vLLM (Scenario 1: Personal)
 
 Start vLLM **before** running NemoClaw onboarding so it is detected automatically during the wizard.
 
@@ -33,26 +57,90 @@ docker run --gpus all --rm -d \
 ```
 
 **Key flags:**
-- `--max-model-len 131072` — Hermes Agent requires at least 64K context; Qwen3.5-9B supports 128K natively and fits comfortably on 48GB with `--gpu-memory-utilization 0.85`
-- `--tool-call-parser hermes` — Qwen3.5 uses Hermes-format tool calls matching what Hermes Agent expects
+- `--max-model-len 131072` — Hermes Agent requires at least 64K context
+- `--tool-call-parser hermes` — required; without it vLLM crashes on tool-call probe requests during onboarding
+- `--enable-auto-tool-choice` — lets vLLM accept tool-call requests automatically
 
-### 1.2 Wait for model to load
+### 1.2 Verify
 
 ```bash
 docker logs -f vllm-qwen
 # Ready when you see: "Application startup complete"
-```
 
-### 1.3 Verify
-
-```bash
 curl -s http://127.0.0.1:8000/v1/models | jq '.data[].id'
 # Expected: "Qwen/Qwen3.5-9B"
 ```
 
 ---
 
-## Part 2 — Install NemoClaw
+## Part 2 — Remote vLLM (Scenario 2: Team)
+
+The remote vLLM server must be running **before** onboarding sandbox 2. The server owner starts it — NemoClaw only needs to reach it over the network.
+
+### 2.1 Remote server requirements
+
+The remote vLLM **must** be started with `--tool-call-parser hermes` and `--enable-auto-tool-choice`.
+Without these flags NemoClaw's onboarding probe sends tool-call requests that crash vLLM (HTTP 500).
+
+Example for a large MoE model on a multi-GPU server:
+
+```bash
+vllm serve Qwen/Qwen3.5-122B-A10B-FP8 \
+  --port 8000 \
+  --tensor-parallel-size 8 \
+  --max-model-len 262144 \
+  --reasoning-parser qwen3 \
+  --enable-auto-tool-choice \
+  --tool-call-parser hermes
+```
+
+### 2.2 Verify connectivity from the NemoClaw host
+
+```bash
+curl -s http://<remote-server-ip>:8000/v1/models | jq '.data[].id'
+# Expected: the model ID served by the remote server
+```
+
+### 2.3 Create the network policy preset
+
+Find the NemoClaw install root on the NemoClaw host:
+
+```bash
+find /home/$USER -name "local-inference.yaml" 2>/dev/null
+# e.g. /home/oemsa/.nemoclaw/source/nemoclaw-blueprint/policies/presets/local-inference.yaml
+```
+
+Create a preset to allow the sandbox to reach the remote server (replace IP and port as needed):
+
+```bash
+cat > <nemoclaw-root>/nemoclaw-blueprint/policies/presets/remote-vllm.yaml << 'EOF'
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+preset:
+  name: remote-vllm
+  description: "Remote vLLM inference server access"
+
+network_policies:
+  remote_vllm:
+    name: remote_vllm
+    endpoints:
+      - host: <remote-server-ip>
+        port: 8000
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: "/**" }
+          - allow: { method: POST, path: "/**" }
+    binaries:
+      - { path: /usr/local/bin/openclaw }
+      - { path: /usr/local/bin/claude }
+EOF
+```
+
+---
+
+## Part 3 — Install NemoClaw
 
 ### Option A: From cloned repo
 
@@ -72,7 +160,7 @@ source ~/.bashrc
 
 ---
 
-## Part 3 — Pre-pull the OpenShell Gateway Image
+## Part 4 — Pre-pull the OpenShell Gateway Image
 
 The gateway image must be present before onboarding or startup will time out waiting for the pull.
 
@@ -86,7 +174,7 @@ docker pull ghcr.io/nvidia/openshell/cluster:0.0.29
 
 ---
 
-## Part 4 — Onboard NemoClaw with Hermes Agent + vLLM
+## Part 5 — Onboard Sandbox 1 (Personal / Local vLLM)
 
 ```bash
 NEMOCLAW_EXPERIMENTAL=1 \
@@ -98,10 +186,9 @@ nemoclaw onboard --agent hermes
 
 ### Wizard walkthrough
 
-**[1/8] Preflight** — runs automatically, no input needed.
+**[1/8] Preflight** — runs automatically.
 
-**[2/8] Starting OpenShell gateway** — k3s initialization takes 60–120s on first run after
-image pre-pull. If it times out, retry with `--resume` and the same env vars:
+**[2/8] Starting OpenShell gateway** — k3s initialization takes 60–120s on first run. If it times out:
 
 ```bash
 NEMOCLAW_EXPERIMENTAL=1 \
@@ -111,12 +198,9 @@ NEMOCLAW_GATEWAY_START_TIMEOUT=900 \
 nemoclaw onboard --resume --agent hermes
 ```
 
-**[3/8] Configuring inference** — with vLLM running and `NEMOCLAW_EXPERIMENTAL=1` set, the
-wizard detects vLLM and shows the full provider list:
+**[3/8] Configuring inference** — with vLLM running and `NEMOCLAW_EXPERIMENTAL=1` set:
 
 ```
-Detected local inference option: vLLM
-
 Inference options:
   1) NVIDIA Endpoints
   2) OpenAI
@@ -130,105 +214,144 @@ Inference options:
 Choose [8]:
 ```
 
-Press `8` then Enter (or just Enter since it is pre-selected). You will then see:
+Press Enter to accept option 8. You will see:
 
 ```
 ✓ Using existing vLLM on localhost:8000
 Detected model: Qwen/Qwen3.5-9B
-ℹ Using chat completions API (tool-call-parser requires /v1/chat/completions)
 ```
 
-When asked for the model name, press Enter to accept `Qwen/Qwen3.5-9B` from the env var.
+**[4/8] Setting up inference provider** — runs automatically. Skip Brave Search when prompted.
 
-> **Note:** If option 8 is missing, vLLM was not detected on port 8000 or `NEMOCLAW_EXPERIMENTAL=1`
-> was not set. Verify `curl http://127.0.0.1:8000/v1/models` returns results, then re-run
-> onboard with the env vars above.
+**[5/8] Messaging channels** — press Enter to skip.
 
-**[4/8] Setting up inference provider** — runs automatically. You should see:
+**[6/8] Creating sandbox** — enter name `my-hermes-assistant`.
+The Hermes base image build takes ~10 minutes on first run (one-time cost).
 
-```
-✓ Created provider vllm-local
-✓ Inference route set: vllm-local / Qwen/Qwen3.5-9B
-```
+**[7/8] Setting up Hermes Agent** — 90s health check runs; may warn on first build, that's normal.
 
-Then answer:
-
-```
-Enable Brave Web Search? [y/N]:    ← press Enter to skip
-```
-
-**[5/8] Messaging channels** — press Enter to skip (Telegram/Discord/Slack are optional).
-
-**[6/8] Creating sandbox** — enter your sandbox name, e.g. `my-hermes-assistant`.
-The Hermes base image build takes ~10 minutes on first run (downloads Python deps and
-`hermes-agent`). This is a one-time cost.
-
-**[7/8] Setting up Hermes Agent** — a 90s health check runs. It may warn that Hermes did not
-respond in time — this is normal on first build. Onboarding continues regardless.
-
-**[8/8] Policy presets** — select **Balanced** (default) and press Enter. On the presets
-screen press Enter again to confirm defaults. `local-inference` must be checked to allow
-Hermes to reach vLLM.
+**[8/8] Policy presets** — select **Balanced**. Ensure `local-inference` is checked.
 
 ---
 
-## Part 5 — First-time Hermes Startup
+## Part 6 — Onboard Sandbox 2 (Team / Remote vLLM)
 
-### 5.1 Connect to the sandbox and start Hermes
-
-```bash
-nemoclaw <sandbox-name> connect
-```
-
-Inside the sandbox, start Hermes manually (required on first connect):
+The Hermes base image is already cached from sandbox 1, so this takes ~1–2 minutes.
 
 ```bash
-/usr/local/bin/nemoclaw-start &
+NEMOCLAW_EXPERIMENTAL=1 \
+NEMOCLAW_PROVIDER=custom \
+NEMOCLAW_ENDPOINT_URL=http://<remote-server-ip>:8000/v1 \
+NEMOCLAW_MODEL=<remote-model-id> \
+COMPATIBLE_API_KEY=dummy \
+NEMOCLAW_GATEWAY_START_TIMEOUT=900 \
+CHAT_UI_URL=http://127.0.0.1:8644 \
+nemoclaw onboard --agent hermes
 ```
 
-Wait for:
+> **Why `CHAT_UI_URL=http://127.0.0.1:8644`?** Port 8642 is already forwarded for sandbox 1.
+> This tells NemoClaw to use host port 8644 for sandbox 2's forward instead.
 
-```
-[gateway] Hermes API: http://127.0.0.1:8642/v1
-[gateway] Health:     http://127.0.0.1:8642/health
-[gateway] Connect any OpenAI-compatible frontend to this endpoint.
-```
+### Wizard walkthrough
 
-**One-time setup — enable auto-start on future connects:**
+**[3/8] Configuring inference** — choose **3) Other OpenAI-compatible endpoint**.
+Press Enter to accept the URL and model name from the env vars.
+
+**[5/8] Messaging channels** — skip.
+
+**[6/8] Creating sandbox** — enter name `hermes-remote`.
+
+**[8/8] Policy presets** — select **Balanced**, and also check `remote-vllm` to allow the sandbox
+to reach the remote server.
+
+---
+
+## Part 7 — First-time Startup
+
+### 7.1 Start Hermes in sandbox 1
 
 ```bash
-echo '/usr/local/bin/nemoclaw-start > /tmp/gateway.log 2>&1 &' >> ~/.bashrc
+nemoclaw my-hermes-assistant connect
 ```
 
-Then exit the sandbox:
+Inside the sandbox:
 
 ```bash
+nohup /usr/local/bin/nemoclaw-start > /tmp/gateway.log 2>&1 & disown
+curl http://localhost:8642/health
+# Expected: {"status": "ok", "platform": "hermes-agent"}
+
+# Add auto-start for future connects
+echo 'nohup /usr/local/bin/nemoclaw-start > /tmp/gateway.log 2>&1 & disown' >> ~/.bashrc
 exit
 ```
 
-> After adding the `~/.bashrc` entry, Hermes starts automatically every time you run
-> `nemoclaw <sandbox-name> connect` — no manual start needed.
-
-### 5.2 Forward Hermes port (new terminal on host)
+### 7.2 Start Hermes in sandbox 2 + add the internal port bridge
 
 ```bash
-openshell forward start --background 8642 <sandbox-name>
-curl http://127.0.0.1:8642/health
+nemoclaw hermes-remote connect
+```
+
+Inside the sandbox:
+
+```bash
+nohup /usr/local/bin/nemoclaw-start > /tmp/gateway.log 2>&1 & disown
+curl http://localhost:8642/health
 # Expected: {"status": "ok", "platform": "hermes-agent"}
+
+# Internal socat bridge: sandbox:8644 → sandbox:8642
+# Needed because openshell forward maps host:8644 → sandbox:8644,
+# but Hermes always listens on 8642 inside the sandbox.
+socat TCP-LISTEN:8644,bind=0.0.0.0,fork TCP:127.0.0.1:8642 > /dev/null 2>&1 &
+curl http://localhost:8644/health
+# Expected: {"status": "ok", "platform": "hermes-agent"}
+
+# Add both to auto-start
+echo 'nohup /usr/local/bin/nemoclaw-start > /tmp/gateway.log 2>&1 & disown' >> ~/.bashrc
+echo 'socat TCP-LISTEN:8644,bind=0.0.0.0,fork TCP:127.0.0.1:8642 > /dev/null 2>&1 &' >> ~/.bashrc
+exit
 ```
 
-### 5.3 Expose port to Docker
+### 7.3 Keep sandbox sessions alive with tmux
 
-`openshell forward` binds only to `127.0.0.1` which Docker containers cannot reach.
-Bridge it to `0.0.0.0` with socat:
+Hermes runs only while a `nemoclaw connect` session is active. Use tmux so the sessions survive
+terminal disconnects:
 
 ```bash
-socat TCP-LISTEN:8643,bind=0.0.0.0,fork TCP:127.0.0.1:8642 &
+tmux new-session -d -s sandbox1 "nemoclaw my-hermes-assistant connect"
+tmux new-session -d -s sandbox2 "nemoclaw hermes-remote connect"
 ```
 
-### 5.4 Start Open WebUI
+Verify both are healthy:
 
-> **Note:** Port 8080 is used by the OpenShell gateway — use `PORT=3000` for Open WebUI.
+```bash
+curl http://127.0.0.1:8642/health   # sandbox 1 (via openshell forward set up during onboarding)
+curl http://127.0.0.1:8644/health   # sandbox 2
+```
+
+To attach and inspect a sandbox without killing it, use `Ctrl+B D` to detach instead of `exit`:
+
+```bash
+tmux attach -t sandbox1   # inspect; Ctrl+B D to detach
+tmux attach -t sandbox2
+```
+
+### 7.4 Host socat bridges (expose to Docker)
+
+`openshell forward` binds to `127.0.0.1` only. Bridge to `0.0.0.0` so Docker containers can reach both:
+
+```bash
+socat TCP-LISTEN:8643,bind=0.0.0.0,fork TCP:127.0.0.1:8642 &   # sandbox 1
+socat TCP-LISTEN:8645,bind=0.0.0.0,fork TCP:127.0.0.1:8644 &   # sandbox 2
+```
+
+---
+
+## Part 8 — Open WebUI Setup
+
+### 8.1 Start Open WebUI
+
+> **Note:** Port 8080 is used by the OpenShell gateway — use `PORT=3000`.
 
 ```bash
 docker run -d \
@@ -242,7 +365,24 @@ docker run -d \
   ghcr.io/open-webui/open-webui:main
 ```
 
-### 5.5 Access from your local browser
+### 8.2 Add both connections with model prefixes
+
+Both Hermes sandboxes return the same model ID (`hermes-agent`) from `/v1/models`. Use Open WebUI's
+**Model ID prefix** field to distinguish them in the model selector.
+
+In Open WebUI → **Settings → Connections**, add a second OpenAI connection:
+
+| Field | Sandbox 1 (local) | Sandbox 2 (remote) |
+|---|---|---|
+| URL | `http://127.0.0.1:8643/v1` | `http://127.0.0.1:8645/v1` |
+| Key | `dummy` | `dummy` |
+| Model ID prefix | `qwen3.5-9b` | `qwen3.5-122b` |
+
+After saving both connections you will see two entries in the model selector:
+- `qwen3.5-9b/hermes-agent` — personal sandbox backed by local Qwen3.5-9B
+- `qwen3.5-122b/hermes-agent` — team sandbox backed by remote Qwen3.5-122B
+
+### 8.3 Access from your local browser
 
 On your **local machine**, open an SSH tunnel:
 
@@ -252,15 +392,13 @@ ssh -L 3000:localhost:3000 <user>@<remote-ip>
 
 Keep that terminal open, then open `http://localhost:3000` in your browser.
 
-Click **选择模型 / Select Model** at the top and choose **hermes-agent**.
-
 ---
 
-## Part 6 — Daily Usage
+## Part 9 — Daily Usage
 
 Every time after a reboot or sandbox restart, run these steps in order.
 
-### Step 1 — Start vLLM
+### Step 1 — Start local vLLM (sandbox 1 only)
 
 ```bash
 docker start vllm-qwen
@@ -269,34 +407,25 @@ docker start vllm-qwen
 curl -s http://127.0.0.1:8000/v1/models | jq '.data[].id'
 ```
 
-### Step 2 — Connect sandbox (Hermes starts automatically)
+### Step 2 — Launch sandbox sessions in tmux
 
 ```bash
-nemoclaw <sandbox-name> connect
+tmux new-session -d -s sandbox1 "nemoclaw my-hermes-assistant connect"
+tmux new-session -d -s sandbox2 "nemoclaw hermes-remote connect"
 ```
 
-If the auto-start `~/.bashrc` entry was added during first-time setup, Hermes starts
-automatically. Verify in the sandbox:
+The `~/.bashrc` auto-start entries handle Hermes startup automatically. Verify:
 
 ```bash
-curl http://localhost:8642/health
-# Expected: {"status": "ok", "platform": "hermes-agent"}
-exit
+curl http://127.0.0.1:8642/health   # sandbox 1
+curl http://127.0.0.1:8644/health   # sandbox 2
 ```
 
-If not yet set up, start manually and add the entry:
+### Step 3 — Start host socat bridges
 
 ```bash
-/usr/local/bin/nemoclaw-start &
-echo '/usr/local/bin/nemoclaw-start > /tmp/gateway.log 2>&1 &' >> ~/.bashrc
-exit
-```
-
-### Step 3 — Forward ports (new terminal on remote machine)
-
-```bash
-openshell forward start --background 8642 <sandbox-name>
 socat TCP-LISTEN:8643,bind=0.0.0.0,fork TCP:127.0.0.1:8642 &
+socat TCP-LISTEN:8645,bind=0.0.0.0,fork TCP:127.0.0.1:8644 &
 ```
 
 ### Step 4 — Start Open WebUI
@@ -307,31 +436,30 @@ docker start open-webui
 
 ### Step 5 — Access from local browser
 
-On your local machine:
-
 ```bash
 ssh -L 3000:localhost:3000 <user>@<remote-ip>
 ```
 
-Open `http://localhost:3000` and select **hermes-agent**.
+Open `http://localhost:3000` and select either `qwen3.5-9b/hermes-agent` or `qwen3.5-122b/hermes-agent`.
 
 ### Step 6 — Shutdown
 
 ```bash
-# Stop port forward and socat
-openshell forward stop 8642 <sandbox-name>
+# Kill tmux sandbox sessions
+tmux kill-session -t sandbox1
+tmux kill-session -t sandbox2
+
+# Stop host socat bridges
 pkill socat
 
-# Stop Open WebUI and vLLM
+# Stop Open WebUI and local vLLM
 docker stop open-webui
 docker stop vllm-qwen
 ```
 
 ---
 
-## Alternative: Remote Endpoints Instead of Local vLLM
-
-If you prefer a cloud provider, replace the `NEMOCLAW_PROVIDER` and `NEMOCLAW_MODEL` env vars:
+## Alternative: Cloud Endpoints Instead of Local/Remote vLLM
 
 | Provider | Env vars |
 |---|---|
@@ -357,10 +485,15 @@ NEMOCLAW_EXPERIMENTAL=1 nemoclaw onboard --resume
 | `K8s namespace not ready` | Disk full — run `docker image prune -f` and free space, then retry |
 | `invalid peer certificate: UnknownIssuer` | Run `openshell gateway destroy -g nemoclaw` then re-onboard without `--resume` |
 | vLLM not listed in wizard | vLLM not running or `NEMOCLAW_EXPERIMENTAL=1` not set |
-| Hermes context window error | Restart vLLM with `--max-model-len 131072` |
-| Open WebUI shows no models | Use port 8643 (socat bridge) not 8642 directly |
+| Remote vLLM crashes during onboard probe | Server missing `--tool-call-parser hermes` and/or `--enable-auto-tool-choice` |
+| Hermes context window error | Restart vLLM with `--max-model-len 131072` (minimum 65536) |
+| Open WebUI shows no models | Use port 8643/8645 (socat bridge) not 8642/8644 directly |
+| Only one `hermes-agent` in Open WebUI | Set a different **Model ID prefix** per connection in Settings → Connections |
+| `Port 8642 already forwarded` on second onboard | Add `CHAT_UI_URL=http://127.0.0.1:8644` to the onboard command |
+| Sandbox 2 health check fails from host | Internal socat bridge missing — connect to sandbox and run: `socat TCP-LISTEN:8644,bind=0.0.0.0,fork TCP:127.0.0.1:8642 > /dev/null 2>&1 &` |
+| Hermes stops when terminal closes | Use tmux: `tmux new-session -d -s sandbox1 "nemoclaw <name> connect"` |
 | `nemoclaw: command not found` | Run `source ~/.bashrc` or add `$(npm config get prefix)/bin` to PATH |
-| Port forward drops | Re-run `openshell forward start --background 8642 <sandbox-name>` |
+| Port forward drops | Re-run `openshell forward start --background <port> <sandbox-name>` |
 
 ---
 
@@ -368,10 +501,15 @@ NEMOCLAW_EXPERIMENTAL=1 nemoclaw onboard --resume
 
 | Task | Command |
 |---|---|
-| Check vLLM | `curl -s http://127.0.0.1:8000/v1/models` |
-| Check Hermes | `curl http://127.0.0.1:8642/health` |
+| Check local vLLM | `curl -s http://127.0.0.1:8000/v1/models` |
+| Check sandbox 1 (Hermes) | `curl http://127.0.0.1:8642/health` |
+| Check sandbox 2 (Hermes) | `curl http://127.0.0.1:8644/health` |
+| Attach to sandbox 1 session | `tmux attach -t sandbox1` (Ctrl+B D to detach) |
+| Attach to sandbox 2 session | `tmux attach -t sandbox2` (Ctrl+B D to detach) |
 | Sandbox status | `nemoclaw <name> status` |
 | Sandbox logs | `nemoclaw <name> logs --follow` |
 | Switch inference | `NEMOCLAW_EXPERIMENTAL=1 nemoclaw onboard --resume` |
 | Rebuild sandbox | `nemoclaw <name> rebuild` |
 | List sandboxes | `openshell sandbox list` |
+| Apply network policy | `nemoclaw <name> policy-add <preset> --yes` |
+| List applied policies | `nemoclaw <name> policy-list` |
